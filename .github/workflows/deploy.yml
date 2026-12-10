@@ -1,0 +1,129 @@
+name: Build, publish and deploy
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+# Avoid overlapping image pushes and deployments.
+concurrency:
+  group: azure-production
+  cancel-in-progress: false
+
+jobs:
+  build-and-deploy:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Check out source code
+        uses: actions/checkout@v4
+
+      - name: Set image name
+        shell: bash
+        run: |
+          echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+
+      - name: Sign in to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build container image
+        run: |
+          docker build \
+            --platform linux/amd64 \
+            --build-arg COMMIT_SHA="$GITHUB_SHA" \
+            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --tag "$IMAGE:$GITHUB_SHA" \
+            --tag "$IMAGE:latest" \
+            .
+
+      - name: Test container
+        shell: bash
+        run: |
+          docker run -d \
+            --name smoke-test \
+            -p 8080:80 \
+            "$IMAGE:$GITHUB_SHA"
+
+          trap 'docker logs smoke-test; docker rm -f smoke-test' EXIT
+
+          curl --fail --silent --show-error \
+            --retry 10 \
+            --retry-connrefused \
+            --retry-delay 2 \
+            --max-time 10 \
+            http://localhost:8080/ \
+            -o /tmp/index.html
+
+          grep -q "My Azure CI/CD Demo" /tmp/index.html
+
+          ACTUAL=$(curl --fail --silent --show-error \
+            --max-time 10 \
+            http://localhost:8080/version.txt)
+
+          test "$ACTUAL" = "$GITHUB_SHA"
+
+      - name: Push image to GHCR
+        run: |
+          docker push "$IMAGE:$GITHUB_SHA"
+          docker push "$IMAGE:latest"
+
+      - name: Notify Azure of the new image
+        if: vars.AZURE_CD_ENABLED == 'true'
+        env:
+          AZURE_WEBHOOK_URL: ${{ secrets.AZURE_WEBHOOK_URL }}
+        run: |
+          if [ -z "$AZURE_WEBHOOK_URL" ]; then
+            echo "AZURE_WEBHOOK_URL is missing."
+            exit 1
+          fi
+
+          curl --fail --silent --show-error \
+            --connect-timeout 15 \
+            --max-time 60 \
+            --output /dev/null \
+            --request POST \
+            --header "Content-Type: application/json" \
+            --data '{}' \
+            "$AZURE_WEBHOOK_URL"
+
+      - name: Verify the deployed commit
+        if: vars.AZURE_CD_ENABLED == 'true'
+        env:
+          APP_URL: ${{ vars.AZURE_APP_URL }}
+        shell: bash
+        run: |
+          if [ -z "$APP_URL" ]; then
+            echo "AZURE_APP_URL is missing."
+            exit 1
+          fi
+
+          for attempt in $(seq 1 40); do
+            ACTUAL=$(curl --fail --silent \
+              --connect-timeout 5 \
+              --max-time 10 \
+              "${APP_URL%/}/version.txt?run=${GITHUB_RUN_ID}-${attempt}" \
+              || true)
+
+            if [ "$ACTUAL" = "$GITHUB_SHA" ]; then
+              echo "Azure is serving commit $GITHUB_SHA"
+              exit 0
+            fi
+
+            echo "Waiting for Azure deployment: attempt $attempt/40"
+            sleep 10
+          done
+
+          echo "Azure did not serve the expected commit in time."
+          exit 1
