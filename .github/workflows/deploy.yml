@@ -59,20 +59,27 @@ jobs:
           trap 'docker logs smoke-test; docker rm -f smoke-test' EXIT
 
           curl --fail --silent --show-error \
-            --retry 10 \
-            --retry-connrefused \
+            --retry 15 \
+            --retry-all-errors \
             --retry-delay 2 \
+            --connect-timeout 2 \
             --max-time 10 \
-            http://localhost:8080/ \
-            -o /tmp/index.html
+            --output /tmp/index.html \
+            http://localhost:8080/
 
           grep -q "My Azure CI/CD Demo" /tmp/index.html
 
           ACTUAL=$(curl --fail --silent --show-error \
+            --retry 5 \
+            --retry-all-errors \
+            --retry-delay 2 \
+            --connect-timeout 2 \
             --max-time 10 \
             http://localhost:8080/version.txt)
 
           test "$ACTUAL" = "$GITHUB_SHA"
+
+          echo "Smoke test passed: HTML and commit match."
 
       - name: Push image to GHCR
         run: |
